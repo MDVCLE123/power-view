@@ -1,6 +1,6 @@
 # marcs-mods
 
-Marc's Claude Code mods, as a plugin marketplace.
+Marc's Claude Code mods, as a plugin marketplace, and **power-view-grok**, the same idea for Grok Build ([its README](plugins/power-view-grok/README.md)).
 
 ## power-view
 
@@ -44,4 +44,5 @@ Then `/reload-plugins` in a running session, or start a new one.
 ```bash
 claude plugin validate plugins/power-view
 claude plugin test plugins/power-view
+python3 -B -m unittest discover -s plugins/power-view-grok/tests
 ```

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""power-view's status line for Grok Build: the live steps box, then model,
+effort, context, branch and cost.
+
+Grok runs it as the [ui.status_line] command and hands it the session as JSON
+on stdin; each printed line is one row (Grok shows up to five). The steps come
+from the run the plugin's hooks keep for this session. Grok re-runs this
+while a turn works, so the box stays live.
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pvlib  # noqa: E402
+
+MAX_LINES = 5
+
+
+def dig(d, *path):
+    for p in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(p)
+    return d
+
+
+def base_row(data, color=True):
+    R, D, B = (pvlib.RESET, "\033[38;5;245m", pvlib.BOLD) if color else ("", "", "")
+    ORANGE, PURPLE, GREEN = ("\033[38;5;208m", "\033[38;5;141m", "\033[38;5;35m") if color else ("", "", "")
+    sep = f" {D}│{R} "
+    parts = []
+    name = dig(data, "model", "display_name") or dig(data, "model", "id")
+    if name:
+        parts.append(f"{ORANGE}◆{R} {B}{name}{R}")
+    effort = dig(data, "effort", "level")
+    if effort:
+        parts.append(f"{D}effort{R} {ORANGE}{effort}{R}")
+    ctx = dig(data, "context_window", "used_percentage")
+    if isinstance(ctx, (int, float)) and not isinstance(ctx, bool):
+        filled = max(0, min(10, round(ctx / 10)))
+        threshold = dig(data, "context_window", "auto_compact_threshold_percent")
+        warn = ctx >= (threshold if isinstance(threshold, (int, float)) else 80)
+        fill = ("\033[38;5;214m" if warn else GREEN) if color else ""
+        parts.append(f"{D}ctx{R} {fill}{'▰' * filled}{D}{'▱' * (10 - filled)}{R} {int(round(ctx))}%")
+    branch = dig(data, "workspace", "branch")
+    cwd = dig(data, "workspace", "current_dir") or data.get("cwd")
+    if cwd:
+        parts.append(f"{D}{pvlib.basename(cwd)}{R}" + (f" {PURPLE}{branch}{R}" if branch else ""))
+    cost = dig(data, "cost", "total_cost_usd")
+    if isinstance(cost, (int, float)) and cost >= 0.005:
+        parts.append(f"{D}${cost:.2f}{R}")
+    return sep.join(parts)
+
+
+def lines_for(data, now_ms, width, color=True):
+    out = []
+    session = data.get("session_id")
+    run = pvlib.load_run(session) if session else None
+    if run:
+        out.extend(pvlib.render_status(run, now_ms, width, max_step_rows=MAX_LINES - 2, color=color))
+    row = base_row(data, color)
+    if row:
+        out.append(row)
+    return out[:MAX_LINES]
+
+
+def main():
+    raw = sys.stdin.read()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        width = int(os.environ.get("COLUMNS") or 100)
+    except ValueError:
+        width = 100
+    color = not os.environ.get("NO_COLOR")
+    for line in lines_for(data, int(time.time() * 1000), width, color):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

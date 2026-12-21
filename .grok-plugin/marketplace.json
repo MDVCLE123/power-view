@@ -1,0 +1,13 @@
+{
+  "name": "marcs-mods",
+  "description": "Marc's Grok Build mods",
+  "owner": { "name": "Marc Visocky" },
+  "plugins": [
+    {
+      "name": "power-view-grok",
+      "description": "Power View for Grok Build: a live steps box in the status line, the Progress Only style as a skill, a tool to ask other agent CLIs, and recent Claude Code conversations to resume",
+      "version": "0.1.0",
+      "source": { "type": "local", "path": "./plugins/power-view-grok" }
+    }
+  ]
+}

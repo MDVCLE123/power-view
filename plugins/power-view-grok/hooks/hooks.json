@@ -1,0 +1,12 @@
+{
+  "description": "power-view-grok: keep the session's steps run for the status line. Every hook only observes; none blocks or changes anything.",
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "StopCancelled": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "command": "python3 \"${GROK_PLUGIN_ROOT}/bin/pv-hook\"", "timeout": 5 }] }]
+  }
+}

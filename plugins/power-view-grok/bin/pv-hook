@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""power-view's Grok Build hooks: keep the session's steps run up to date.
+
+Grok runs this for each event in hooks/hooks.json and sends the event as JSON
+on stdin. It never writes to stdout, so it never blocks or changes a tool
+call or a prompt: every event is only observed. Any error is swallowed, since
+a hook that fails must not get in the way of the session.
+
+  SessionStart       refresh the status line launcher, drop week-old runs
+  UserPromptSubmit   start a run titled by the prompt
+  PreToolUse         show the tool call as the working step (until a plan comes)
+  PostToolUse        the steps tool or todo_write sets the plan
+  Stop / StopCancelled / StopFailure   end the run
+"""
+import json
+import os
+import stat
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pvlib  # noqa: E402
+
+EVENT_ALIASES = {
+    "session_start": "SessionStart", "user_prompt_submit": "UserPromptSubmit",
+    "pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse",
+    "post_tool_use_failure": "PostToolUseFailure", "stop": "Stop",
+    "stop_cancelled": "StopCancelled", "stop_failure": "StopFailure",
+}
+
+LAUNCHER = """#!/bin/sh
+# Written by the power-view-grok plugin at each session start, so the status
+# line follows the plugin when it updates. Set it in ~/.grok/config.toml:
+#   [ui.status_line]
+#   type = "command"
+#   command = "~/.grok/power-view/statusline"
+exec python3 {script} "$@"
+"""
+
+
+def shell_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def write_launcher(plugin_root):
+    script = os.path.join(plugin_root, "bin", "pv-statusline")
+    if not os.path.isfile(script):
+        return
+    path = os.path.join(pvlib.state_dir(), "statusline")
+    body = LAUNCHER.format(script=shell_quote(script))
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == body:
+                return
+    except OSError:
+        pass
+    os.makedirs(pvlib.state_dir(), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(tmp, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    os.replace(tmp, path)
+
+
+def event_name(data):
+    name = data.get("hook_event_name") or os.environ.get("GROK_HOOK_EVENT") or ""
+    if name in EVENT_ALIASES.values():
+        return name
+    return EVENT_ALIASES.get(str(data.get("hookEventName") or name), name)
+
+
+def handle(data, now_ms):
+    event = event_name(data)
+    session = data.get("sessionId") or data.get("session_id") or os.environ.get("GROK_SESSION_ID")
+    # A helper agent's own turns and tool calls aren't the session's steps
+    if data.get("subagentType"):
+        return
+    if event == "SessionStart":
+        root = os.environ.get("GROK_PLUGIN_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        write_launcher(root)
+        pvlib.prune_runs(now=now_ms / 1000)
+        return
+    if not session:
+        return
+    with pvlib.SessionLock(session):
+        run = pvlib.load_run(session)
+        if event == "UserPromptSubmit":
+            title = pvlib.truncate(pvlib.first_line(data.get("prompt") or ""), 60) or "Working"
+            run = pvlib.new_run(title, now_ms)
+        elif event == "PreToolUse":
+            tool = data.get("toolName") or data.get("tool_name") or ""
+            if run is None or pvlib.is_quiet(tool):
+                return
+            run = pvlib.add_auto_step(run, pvlib.describe_call(tool, data.get("toolInput") or data.get("tool_input")), now_ms)
+        elif event in ("PostToolUse", "PostToolUseFailure"):
+            tool = data.get("toolName") or data.get("tool_name") or ""
+            args = data.get("toolInput") or data.get("tool_input") or {}
+            if pvlib.is_steps_tool(tool):
+                title, items = pvlib.parse_steps_input(args)
+                if not items:
+                    return
+                run = pvlib.set_steps(run or pvlib.new_run("", now_ms), items, title, now_ms)
+            elif pvlib.is_todo_tool(tool):
+                # A plan from the steps tool wins over todos
+                if run is not None and not run.get("isAuto") and not run.get("todoOrder"):
+                    return
+                run = pvlib.apply_todos(run, args, now_ms)
+            else:
+                return
+        elif event in ("Stop", "StopCancelled", "StopFailure"):
+            if run is None or run.get("endedAt") is not None:
+                return
+            run = pvlib.end_run(run, now_ms)
+        else:
+            return
+        if run is not None:
+            pvlib.save_run(session, run)
+
+
+def main():
+    try:
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+        if isinstance(data, dict):
+            handle(data, int(time.time() * 1000))
+    except Exception as e:  # never get in the session's way
+        if os.environ.get("POWER_VIEW_GROK_DEBUG"):
+            print(f"power-view-grok hook: {e!r}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
