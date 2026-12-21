@@ -63,6 +63,23 @@ class Hooks(unittest.TestCase):
         self.hook(grok_event("PostToolUse", toolName="todo_write", toolInput={"merge": False, "todos": [{"id": "1", "content": "Other", "status": "pending"}]}))
         self.assertEqual(self.run_of()["steps"][0]["text"], "Read code")
 
+    def test_steps_plan_wins_even_after_an_earlier_todo_write(self):
+        self.hook(grok_event("UserPromptSubmit", prompt="Do it"))
+        self.hook(grok_event("PostToolUse", toolName="todo_write", toolInput={"merge": False, "todos": [{"id": "1", "content": "Todo one", "status": "pending"}]}))
+        plan = {"title": "Plan", "steps": [{"text": f"Step {i}", "status": "pending"} for i in range(5)]}
+        self.hook(grok_event("PostToolUse", toolName="power-view__steps", toolInput=plan))
+        self.hook(grok_event("PostToolUse", toolName="todo_write", toolInput={"merge": True, "todos": [{"id": "1", "status": "completed"}]}))
+        self.assertEqual([s["text"] for s in self.run_of()["steps"]], [f"Step {i}" for i in range(5)])
+        # The next prompt starts fresh, and todo_write feeds it again
+        self.hook(grok_event("UserPromptSubmit", prompt="Again"))
+        self.hook(grok_event("PostToolUse", toolName="todo_write", toolInput={"merge": False, "todos": [{"id": "1", "content": "New", "status": "pending"}]}))
+        self.assertEqual([s["text"] for s in self.run_of()["steps"]], ["New"])
+
+    def test_failed_tool_call_changes_nothing(self):
+        self.hook(grok_event("UserPromptSubmit", prompt="Do it"))
+        self.hook(grok_event("PostToolUseFailure", toolName="todo_write", toolInput={"merge": False, "todos": [{"id": "1", "content": "X", "status": "pending"}]}))
+        self.assertEqual(self.run_of()["steps"], [])
+
     def test_todo_write_feeds_the_box(self):
         self.hook(grok_event("UserPromptSubmit", prompt="Do it"))
         self.hook(grok_event("PreToolUse", toolName="todo_write", toolInput={}))

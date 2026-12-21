@@ -63,6 +63,22 @@ CLI_SPECS = [
 EXTRA_DIRS = ["~/.local/bin", "~/.cursor/bin", "~/.npm-global/bin", "~/.bun/bin", "~/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
 
 
+def safe_prompt(prompt):
+    """The prompt goes last in argv; one starting with a dash (a Markdown bullet, say)
+    would read as a flag, so it gets a leading space."""
+    return " " + prompt if prompt.startswith("-") else prompt
+
+
+def safe_value(value):
+    """A model or session id the CLI takes as a flag's value: no dashes up front, no spaces."""
+    value = (value or "").strip()
+    return value if value and not value.startswith("-") and not any(c.isspace() for c in value) else ""
+
+
+def build_argv(s, path, prompt, mode, model, cwd, session_id):
+    return s["argv"](path, safe_prompt(prompt), mode, safe_value(model), cwd, safe_value(session_id) or None)
+
+
 def spec(cli_id):
     return next((s for s in CLI_SPECS if s["id"] == cli_id or s["name"].lower() == str(cli_id).lower() or s["bin"] == cli_id), None)
 

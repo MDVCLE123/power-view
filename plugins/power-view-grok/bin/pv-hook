@@ -9,13 +9,15 @@ a hook that fails must not get in the way of the session.
   SessionStart       refresh the status line launcher, drop week-old runs
   UserPromptSubmit   start a run titled by the prompt
   PreToolUse         show the tool call as the working step (until a plan comes)
-  PostToolUse        the steps tool or todo_write sets the plan
+  PostToolUse        the steps tool or todo_write sets the plan (a failed
+                     call fires PostToolUseFailure instead, which changes nothing)
   Stop / StopCancelled / StopFailure   end the run
 """
 import json
 import os
 import stat
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,7 +26,7 @@ import pvlib  # noqa: E402
 EVENT_ALIASES = {
     "session_start": "SessionStart", "user_prompt_submit": "UserPromptSubmit",
     "pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse",
-    "post_tool_use_failure": "PostToolUseFailure", "stop": "Stop",
+    "stop": "Stop",
     "stop_cancelled": "StopCancelled", "stop_failure": "StopFailure",
 }
 
@@ -55,11 +57,18 @@ def write_launcher(plugin_root):
     except OSError:
         pass
     os.makedirs(pvlib.state_dir(), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(body)
-    os.chmod(tmp, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=pvlib.state_dir(), prefix=".statusline-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(tmp, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def event_name(data):
@@ -92,7 +101,7 @@ def handle(data, now_ms):
             if run is None or pvlib.is_quiet(tool):
                 return
             run = pvlib.add_auto_step(run, pvlib.describe_call(tool, data.get("toolInput") or data.get("tool_input")), now_ms)
-        elif event in ("PostToolUse", "PostToolUseFailure"):
+        elif event == "PostToolUse":
             tool = data.get("toolName") or data.get("tool_name") or ""
             args = data.get("toolInput") or data.get("tool_input") or {}
             if pvlib.is_steps_tool(tool):
@@ -100,9 +109,10 @@ def handle(data, now_ms):
                 if not items:
                     return
                 run = pvlib.set_steps(run or pvlib.new_run("", now_ms), items, title, now_ms)
+                run.update(source="steps", todos={}, todoOrder=[])
             elif pvlib.is_todo_tool(tool):
-                # A plan from the steps tool wins over todos
-                if run is not None and not run.get("isAuto") and not run.get("todoOrder"):
+                # A plan from the steps tool wins over todos for the rest of the turn
+                if run is not None and run.get("source") == "steps":
                     return
                 run = pvlib.apply_todos(run, args, now_ms)
             else:

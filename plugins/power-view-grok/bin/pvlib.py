@@ -111,11 +111,18 @@ def prune_runs(max_age_days=7, now=None):
         return 0
     removed = 0
     for name in names:
+        # A run's file changes at every save; its lock goes with it, never on its own age
+        if not name.endswith(".json"):
+            continue
         p = os.path.join(folder, name)
         try:
             if os.path.getmtime(p) < cutoff:
                 os.unlink(p)
                 removed += 1
+                try:
+                    os.unlink(p + ".lock")
+                except OSError:
+                    pass
         except OSError:
             pass
     return removed
@@ -229,10 +236,12 @@ def set_steps(run, items, title, now_ms):
     """Merges a new full list into the run, keeping each step's timings."""
     run = dict(run or new_run("", now_ms))
     previous = run.get("steps") or []
+    texts = {item["text"] for item in items}
     steps = []
     for i, item in enumerate(items):
         old = next((p for p in previous if p.get("text") == item["text"]), None)
-        if old is None and i < len(previous):
+        # A reworded step keeps the timings of the step in its place, unless that step is still in the list
+        if old is None and i < len(previous) and previous[i].get("text") not in texts:
             old = previous[i]
         step = {"text": item["text"], "status": item["status"]}
         started = (old or {}).get("startedAt")
@@ -303,14 +312,16 @@ def apply_todos(run, args, now_ms):
         todos[tid] = cur
         if tid not in order:
             order.append(tid)
-    run["todos"], run["todoOrder"] = todos, order
+    run["todos"], run["todoOrder"], run["source"] = todos, order, "todo"
     items = []
     for tid in order:
         t = todos.get(tid) or {}
         if t.get("status") == "cancelled" or not t.get("content"):
             continue
         items.append({"text": first_line(t["content"]), "status": to_status(t.get("status"))})
-    return set_steps(run, items, None, now_ms)
+    run = set_steps(run, items, None, now_ms)
+    run["source"] = "todo"
+    return run
 
 
 def end_run(run, now_ms):

@@ -138,16 +138,22 @@ def tool_ask_agent_cli(args, runner=run_cli):
     cwd = os.path.expanduser(str(args.get("cwd") or os.getcwd()))
     if not os.path.isdir(cwd):
         return text_result(f"No folder at {cwd}.", True)
-    session_id = args.get("session_id") if s["canResume"] else None
+    session_id = clis.safe_value(str(args.get("session_id") or "")) if s["canResume"] else ""
+    if args.get("session_id") and s["canResume"] and not session_id:
+        return text_result(f"That session_id doesn't look like one {s['name']} gave.", True)
+    model = clis.safe_value(str(args.get("model") or ""))
+    if args.get("model") and not model:
+        return text_result("That model name can't start with a dash or hold spaces.", True)
+    session_id = session_id or None
     timeout = max(10, min(3600, int(args.get("timeout_sec") or 600)))
-    argv = s["argv"](path, message, mode, str(args.get("model") or ""), cwd, session_id)
+    argv = clis.build_argv(s, path, message, mode, model, cwd, session_id)
     code, out, err, timed_out = runner(argv, cwd, timeout)
     parsed = clis.parse_output(s["format"], out)
     sid = parsed["sessionId"] or session_id
     reply = parsed["reply"]
     if len(reply) > MAX_REPLY:
         reply = reply[:MAX_REPLY] + "\n… (cut)"
-    parts = [f"{s['name']} ({mode}{', model ' + args['model'] if args.get('model') else ''}) in {cwd}:"]
+    parts = [f"{s['name']} ({mode}{', model ' + model if model else ''}) in {cwd}:"]
     if timed_out:
         parts.append(f"It didn't finish within {timeout}s and was stopped.")
     parts.append(reply or "(no reply)")

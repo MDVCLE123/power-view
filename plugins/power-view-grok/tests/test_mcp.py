@@ -121,6 +121,16 @@ class Mcp(unittest.TestCase):
         self.assertEqual(first, ["-p", "--output-format", "json", "--permission-mode", "plan", "Review auth.py"])
         self.assertEqual(second, ["-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--model", "opus", "--resume", "abc-123", "Now fix it"])
 
+    def test_dashes_never_become_flags(self):
+        fake_cli(self.bin, "claude", json.dumps({"type": "result", "result": "ok", "session_id": "s-1"}))
+        r = self.server.call("ask_agent_cli", {"cli": "claude", "message": "- list the open bugs", "cwd": self.state.home})
+        self.assertFalse(r["isError"])
+        self.assertEqual(self.argv_log()[0][-1], " - list the open bugs")
+        self.assertTrue(self.server.call("ask_agent_cli", {"cli": "claude", "message": "Q", "model": "--dangerously-skip-permissions"})["isError"])
+        self.assertTrue(self.server.call("ask_agent_cli", {"cli": "claude", "message": "Q", "session_id": "--x"})["isError"])
+        self.assertTrue(self.server.call("ask_agent_cli", {"cli": "claude", "message": "Q", "model": "a b"})["isError"])
+        self.assertEqual(len(self.argv_log()), 1)
+
     def test_ask_cursor_reads_stream_json(self):
         lines = [
             {"type": "system", "session_id": "cur-9", "model": "grok"},
@@ -165,11 +175,15 @@ class Mcp(unittest.TestCase):
             f.write("\n".join(compact(x) for x in lines) + "\n")
         with open(os.path.join(folder, "never-answered.jsonl"), "w") as f:
             f.write(compact(lines[0]) + "\n")
+        # A transcript with a bad escape in its cwd is still listed, without the folder
+        with open(os.path.join(folder, "bad-escape.jsonl"), "w") as f:
+            f.write('{"type":"user","cwd":"C:\\\\x\\q","message":{"content":"Odd folder here now"}}\n' + compact(lines[1]) + "\n")
         text = self.server.call("claude_sessions", {"count": 5})["content"][0]["text"]
         self.assertIn("Flaky test fix", text)
         self.assertIn("> Fix the flaky test please", text)
         self.assertIn("'claude' '--resume' '1111-2222'", text)
         self.assertNotIn("never-answered", text)
+        self.assertIn("'claude' '--resume' 'bad-escape'", text)
 
     def test_a_slow_cli_doesnt_hold_up_steps(self):
         slow = os.path.join(self.bin, "codex")

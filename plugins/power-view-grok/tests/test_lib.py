@@ -54,6 +54,36 @@ class Runs(unittest.TestCase):
         self.assertEqual(run["steps"][0]["endedAt"], 5000)
         self.assertEqual(run["steps"][1]["startedAt"], 5000)
 
+    def test_new_step_in_front_doesnt_take_old_timings(self):
+        run = pvlib.set_steps(pvlib.new_run("T", 0), [{"text": "A", "status": "completed"}], "T", 100)
+        run = pvlib.set_steps(run, [{"text": "B", "status": "in_progress"}, {"text": "A", "status": "completed"}], None, 900)
+        self.assertEqual(run["steps"][0]["startedAt"], 900)
+        self.assertEqual(run["steps"][1]["endedAt"], 100)
+        # A reworded step in the same place keeps its start
+        run = pvlib.set_steps(run, [{"text": "B, reworded", "status": "in_progress"}, {"text": "A", "status": "completed"}], None, 2000)
+        self.assertEqual(run["steps"][0]["startedAt"], 900)
+
+    def test_prune_keeps_live_locks(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["POWER_VIEW_GROK_STATE"] = d
+            try:
+                pvlib.save_run("live", {"title": "x"})
+                pvlib.save_run("stale", {"title": "y"})
+                for sid in ("live", "stale"):
+                    with pvlib.SessionLock(sid):
+                        pass
+                    os.utime(pvlib.run_path(sid) + ".lock", (0, 0))
+                os.utime(pvlib.run_path("stale"), (0, 0))
+                self.assertEqual(pvlib.prune_runs(), 1)
+                self.assertTrue(os.path.exists(pvlib.run_path("live") + ".lock"))
+                self.assertTrue(os.path.exists(pvlib.run_path("live")))
+                self.assertFalse(os.path.exists(pvlib.run_path("stale") + ".lock"))
+                self.assertFalse(os.path.exists(pvlib.run_path("stale")))
+            finally:
+                del os.environ["POWER_VIEW_GROK_STATE"]
+
     def test_auto_steps(self):
         run = pvlib.new_run("T", 0)
         run = pvlib.add_auto_step(run, "Read a", 1)

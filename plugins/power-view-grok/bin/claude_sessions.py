@@ -51,7 +51,11 @@ def ago(ms, now_ms):
 def recent(home, n=10):
     root = os.path.join(home, ".claude", "projects")
     files = []
-    for d in os.listdir(root) if os.path.isdir(root) else []:
+    try:
+        folders = os.listdir(root) if os.path.isdir(root) else []
+    except OSError:
+        folders = []
+    for d in folders:
         if d.startswith("-private-") or "tmp-claude" in d:
             continue
         folder = os.path.join(root, d)
@@ -102,7 +106,10 @@ def recent(home, n=10):
                         if cwd is None:
                             m = CWD.search(line)
                             if m:
-                                cwd = json.loads('"' + m.group(1) + '"')
+                                try:
+                                    cwd = json.loads('"' + m.group(1) + '"')
+                                except ValueError:
+                                    cwd = None
                         text = _user_text(line)
                         if text:
                             first = first or text
