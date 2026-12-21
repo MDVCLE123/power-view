@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""power-view's MCP server for Grok Build (stdio, newline-delimited JSON-RPC).
+
+Tools:
+  steps           the live steps box: the plugin's hooks read each call's
+                  input into the session's run, and this returns the box
+  agent_clis      the other agent CLIs found on this device
+  ask_agent_cli   ask one of them (Claude Code, Cursor Agent, Codex, …) headless
+  claude_sessions recent Claude Code conversations, with the command to resume each
+
+Standard library only. stdout carries protocol messages and nothing else.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import claude_sessions  # noqa: E402
+import clis  # noqa: E402
+import pvlib  # noqa: E402
+
+SERVER = {"name": "power-view", "version": "0.1.0"}
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MAX_REPLY = 40_000
+
+TOOLS = [
+    {
+        "name": "steps",
+        "description": (
+            "Updates the live steps box the user watches in the status line while you work. Send the full list every "
+            "time: when you plan, and each time a step starts (in_progress), finishes (completed) or gets stuck "
+            "(blocked). Only one step in_progress at a time. Keep each step under 8 words."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "A short title for the whole task, under 60 characters"},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string"},
+                            "status": {"type": "string", "enum": list(pvlib.STATUSES)},
+                        },
+                        "required": ["text", "status"],
+                    },
+                },
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "agent_clis",
+        "description": "Lists the other agent CLIs installed on this device that ask_agent_cli can run, with the modes each runs in.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "ask_agent_cli",
+        "description": (
+            "Sends a message to another agent CLI on this device (Claude Code, Cursor Agent, Codex, Gemini CLI, Aider, "
+            "OpenCode, Amp, Goose, Qwen Code) and returns its reply. Modes: plan and ask are read-only; agent can edit "
+            "files. CLIs that can resume (Claude Code, Cursor Agent) return a session_id; pass it back to continue the "
+            "same conversation. For the others, put the conversation so far in the message yourself."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cli": {"type": "string", "description": "Its id from agent_clis, e.g. claude, cursor, codex"},
+                "message": {"type": "string"},
+                "mode": {"type": "string", "enum": ["plan", "ask", "agent"], "description": "Default: the CLI's safest mode"},
+                "model": {"type": "string", "description": "Optional model for the CLI's own --model flag"},
+                "cwd": {"type": "string", "description": "Folder to run in. Default: the current folder"},
+                "session_id": {"type": "string", "description": "Continue this conversation (Claude Code, Cursor Agent)"},
+                "timeout_sec": {"type": "integer", "minimum": 10, "maximum": 3600, "description": "Default 600"},
+            },
+            "required": ["cli", "message"],
+        },
+    },
+    {
+        "name": "claude_sessions",
+        "description": "Lists recent Claude Code conversations on this device (title, folder, last prompt, how the reply began, when) with the command to resume each in a terminal.",
+        "inputSchema": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10"}}},
+    },
+]
+
+
+def text_result(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def tool_steps(args):
+    title, items = pvlib.parse_steps_input(args)
+    if not items:
+        return text_result("Send at least one step, each with text and status.", True)
+    now = int(time.time() * 1000)
+    run = pvlib.set_steps(pvlib.new_run(title or "Working", now), items, title, now)
+    return text_result(pvlib.render_box(run, now) + "\nThe steps box in the status line is updated.")
+
+
+def tool_agent_clis(_args):
+    found = clis.available()
+    if not found:
+        names = ", ".join(s["name"] for s in clis.CLI_SPECS)
+        return text_result(f"No other agent CLIs found on this device. These can be used once installed: {names}.")
+    lines = [f"- {c['id']}: {c['name']} at {c['path']}, modes {', '.join(c['modes'])} "
+             f"({'; '.join(clis.MODE_HINTS[m] for m in c['modes'])})" + (", can resume" if c["canResume"] else "") for c in found]
+    return text_result("Agent CLIs on this device:\n" + "\n".join(lines))
+
+
+def run_cli(argv, cwd, timeout):
+    """Runs a CLI headless; returns (exit code, stdout, stderr, timed out)."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, "NO_COLOR": "1", "CI": os.environ.get("CI", "1")})
+        return p.returncode, p.stdout, p.stderr, False
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return None, out, "", True
+
+
+def tool_ask_agent_cli(args, runner=run_cli):
+    s = clis.spec(str(args.get("cli") or ""))
+    if s is None:
+        return text_result(f"Unknown CLI {args.get('cli')!r}. Known: {', '.join(x['id'] for x in clis.CLI_SPECS)}.", True)
+    path = clis.find(s["bin"])
+    if path is None:
+        return text_result(f"{s['name']} isn't installed on this device (no `{s['bin']}` found).", True)
+    message = str(args.get("message") or "").strip()
+    if not message:
+        return text_result("Send a message to ask.", True)
+    mode = args.get("mode") or s["modes"][0]
+    if mode not in s["modes"]:
+        return text_result(f"{s['name']} runs in {', '.join(s['modes'])}, not {mode}.", True)
+    cwd = os.path.expanduser(str(args.get("cwd") or os.getcwd()))
+    if not os.path.isdir(cwd):
+        return text_result(f"No folder at {cwd}.", True)
+    session_id = clis.safe_value(str(args.get("session_id") or "")) if s["canResume"] else ""
+    if args.get("session_id") and s["canResume"] and not session_id:
+        return text_result(f"That session_id doesn't look like one {s['name']} gave.", True)
+    model = clis.safe_value(str(args.get("model") or ""))
+    if args.get("model") and not model:
+        return text_result("That model name can't start with a dash or hold spaces.", True)
+    session_id = session_id or None
+    timeout = max(10, min(3600, int(args.get("timeout_sec") or 600)))
+    argv = clis.build_argv(s, path, message, mode, model, cwd, session_id)
+    code, out, err, timed_out = runner(argv, cwd, timeout)
+    parsed = clis.parse_output(s["format"], out)
+    sid = parsed["sessionId"] or session_id
+    reply = parsed["reply"]
+    if len(reply) > MAX_REPLY:
+        reply = reply[:MAX_REPLY] + "\n… (cut)"
+    parts = [f"{s['name']} ({mode}{', model ' + model if model else ''}) in {cwd}:"]
+    if timed_out:
+        parts.append(f"It didn't finish within {timeout}s and was stopped.")
+    parts.append(reply or "(no reply)")
+    if parsed["tools"]:
+        parts.append("It ran: " + "; ".join(parsed["tools"][-20:]))
+    if mode == "agent":
+        parts.append("It ran in agent mode, so it may have changed files; check git status.")
+    is_error = timed_out or parsed["isError"] or (code not in (0, None))
+    if code not in (0, None):
+        parts.append(f"Exit code {code}." + (f" stderr: {pvlib.truncate(err.strip(), 2000)}" if err.strip() else ""))
+    if sid:
+        parts.append(f"session_id: {sid}")
+    parts.append("Continue it in a terminal: " + clis.shell_line(cwd, s["interactive"](path, sid)))
+    return text_result("\n\n".join(parts), bool(is_error and not reply))
+
+
+def tool_claude_sessions(args):
+    home = os.path.expanduser("~")
+    n = max(1, min(50, int(args.get("count") or 10)))
+    rows = claude_sessions.recent(home, n)
+    if not rows:
+        return text_result("No Claude Code conversations found in ~/.claude/projects.")
+    now = int(time.time() * 1000)
+    lines = []
+    for r in rows:
+        where = claude_sessions.short_dir(r["cwd"] or "", home)
+        detail = ("> " + r["lastPrompt"]) if r["lastPrompt"] and r["lastPrompt"] != r["name"] else ("< " + r["lastReply"] if r["lastReply"] else "")
+        resume = clis.shell_line(r["cwd"] or home, ["claude", "--resume", r["sessionId"]])
+        lines.append(f"- {r['name']} · {where or '?'} · {claude_sessions.ago(r['updatedAt'], now)} ago\n  {detail}\n  resume: {resume}".rstrip())
+    return text_result("Recent Claude Code conversations, newest first:\n" + "\n".join(lines))
+
+
+HANDLERS = {"steps": tool_steps, "agent_clis": tool_agent_clis, "ask_agent_cli": tool_ask_agent_cli, "claude_sessions": tool_claude_sessions}
+
+
+def handle(msg):
+    """One JSON-RPC message → its response, or None for a notification."""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+    method, mid = msg.get("method"), msg.get("id")
+    if "id" not in msg:
+        return None
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        return {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER,
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        fn = HANDLERS.get(name)
+        if fn is None:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        try:
+            result = fn(args)
+        except Exception as e:  # a tool failure is a result, not a dead server
+            result = text_result(f"{name} failed: {e}", True)
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+_out = threading.Lock()
+
+
+def send(reply):
+    if reply:
+        with _out:
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            continue
+        if isinstance(msg, dict) and msg.get("method") == "tools/call" and "id" in msg:
+            # A tool call runs on its own thread, so a long ask_agent_cli never holds up the steps box
+            threading.Thread(target=lambda m=msg: send(handle(m)), daemon=True).start()
+        else:
+            send([r for r in (handle(m) for m in msg) if r] if isinstance(msg, list) else handle(msg))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

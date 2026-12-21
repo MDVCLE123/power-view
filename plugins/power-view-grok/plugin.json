@@ -1,0 +1,9 @@
+{
+  "name": "power-view-grok",
+  "version": "0.1.0",
+  "description": "Power View for Grok Build: a live steps box in the status line (fed by a steps tool, todo_write and tool calls), the Progress Only style as a skill, an agent CLI tool to ask Claude Code, Cursor Agent, Codex and others, and a list of recent Claude Code conversations to resume",
+  "author": { "name": "Marc Visocky" },
+  "repository": "https://github.com/MDVCLE123/power-view",
+  "license": "MIT",
+  "keywords": ["progress", "steps", "status-line", "agent-cli"]
+}
